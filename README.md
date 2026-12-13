@@ -42,8 +42,8 @@ the network:
   directory addresses and the auth server's public key compiled in. t2launch's
   hook overwrites both in memory, using the addresses from
   `T2LAUNCH_WON_ENDPOINTS` and the key from wonemu's `verifier.der`, so the game
-  finds wonemu and trusts the certificates it signs. torch reads the same
-  settings in its engine. Your client needs to do the same.
+  finds wonemu and trusts the certificates it signs. torch does the same in
+  its engine from its own WON settings. Your client needs to do the same.
 - **TribesNext (T2CSRI) support.** TribesNext accounts sign in with an RSA
   account certificate and a challenge/response that the stock game cannot do.
   Both projects add the same console functions for it:
