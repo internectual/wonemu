@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -254,7 +255,16 @@ bool stopService(int port, const std::string& bind) {
 volatile sig_atomic_t g_signalled = 0;
 void onSignal(int) { g_signalled = 1; }
 
+// The state directory and any missing parents (a fresh $XDG_STATE_HOME has no t2launch/ yet);
+// the directory itself is owner-only.
+static void makeStateDir(const std::string& dir) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    chmod(dir.c_str(), 0700);
+}
+
 int runForeground(const Options& o) {
+    makeStateDir(o.logDir);
     EmulatorConfig cfg = buildConfig(o);
     Emulator emu(cfg);
     emu.start();
@@ -306,8 +316,7 @@ static std::string selfExe(const char* argv0) {
 
 int ensure(const Options& o, const char* self) {
     if (o.emptyDirectory) { fprintf(stderr, "--ensure serves a populated directory\n"); return 1; }
-    mkdir(o.logDir.c_str(), 0700);
-    chmod(o.logDir.c_str(), 0700);
+    makeStateDir(o.logDir);
     // An emulator built from these options (not started) tells us the identity the service must report.
     EmulatorConfig cfg = buildConfig(o);
     // Keys are provisioned by start(); do it on a probe with ephemeral ports so the identity hashes match.
@@ -399,7 +408,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (o.action == "reserve") {
-            mkdir(o.logDir.c_str(), 0700);
+            makeStateDir(o.logDir);
             CommunityStore store(o.communityDb.empty() ? o.logDir + "/community.sqlite3" : o.communityDb);
             Profile p = store.reserveLocalAccount(o.reserveUser, localAuthUserId(o.reserveUser));
             printf("[wonemu] Reserved local account %s; enter its chosen password at the game login screen.\n", p.username.c_str());
