@@ -1,7 +1,7 @@
 #pragma once
 // WON client: what the retail executable does natively when the scripts call
 // WONStartLogin() and friends. Talks the real wire protocol to any WON auth
-// server (Torch's emulator, t2launch's wonemu.py, a TribesNext-fronting one).
+// server (wonemu itself, or any other WON-compatible one).
 #include "won/won_directory.h"
 #include "won/won_crypto.h"
 
