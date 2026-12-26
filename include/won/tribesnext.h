@@ -64,6 +64,28 @@ std::string decryptChallengeHex(const AccountCredentials& credentials, const std
 std::string decryptServerChallenge(const AccountCredentials& credentials, const std::string& encryptedHex,
                                    const std::string& clientChallenge);
 
+// One-use proof-of-possession challenge for mesh authentication. Its expected
+// plaintext is bound to server peer ID, client/server nonces, and cert hash.
+struct TribesNextProofChallenge {
+    std::string ciphertextHex;
+    std::string certificateFingerprint;
+    BigInt expected;
+};
+// Binds the expected plaintext to the verifier identity, both fresh nonces and
+// the certificate fingerprint so the proof cannot be forwarded to another login.
+TribesNextProofChallenge createTribesNextProofChallenge(const std::string& certificate,
+                                                        const std::string& serverPeerId,
+                                                        const std::string& clientNonce,
+                                                        const std::string& serverNonce);
+bool verifyTribesNextProofContextResponse(const AccountCertificate& certificate,
+                                          const std::string& serverPeerId,
+                                          const std::string& clientNonce,
+                                          const std::string& serverNonce,
+                                          const std::string& responseHex);
+bool verifyTribesNextProofResponse(const AccountCertificate& certificate,
+                                   const TribesNextProofChallenge& challenge,
+                                   const std::string& responseHex);
+
 // ---- account server (RECOVER) ----
 Bytes recoveryRequest(const std::string& username, const std::string& password, int64_t utcSeconds = 0);
 // Parses the CERT:/EXP: reply; throws WonError (message NOTFOUND, INVALIDPASSWORD, ...) otherwise.

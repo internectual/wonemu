@@ -1,4 +1,5 @@
 #pragma once
+#include "won/platform_socket.h"
 // IRC service (wonemu.py IRCHandler :1076): the certificate/challenge login,
 // DBQA/DBQAX/DBMSG tunnelling for the community queries, and chat. Unlike
 // t2launch's single-user echo, chat here is a real hub: channel members see
@@ -6,6 +7,7 @@
 #include "won/won_wire.h"
 
 #include <functional>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -20,12 +22,16 @@ class Emulator;
 
 struct IrcClient {
     std::string nick, ident;
+    std::atomic<bool> meshChat{true};  // bridge only when this session uses local mesh chat
     std::set<std::string> channels;  // lower-case
     std::function<void(const std::string&)> send;  // one full line without CRLF
 };
 
 class IrcHub {
 public:
+    using MeshPublisher = std::function<void(const std::string& command, const std::string& channel,
+                                             const std::string& text)>;
+    using MeshPresencePublisher = std::function<void(const std::string& channel, bool joined)>;
     static constexpr const char* kServer = "wonemu.local";
 
     // Registers a client under its nick; a second login of the same nick
@@ -36,6 +42,11 @@ public:
     void part(IrcClient* c, const std::string& channel);
     // Delivers to the channel's other members or the nick; returns false if the target is unknown.
     bool message(IrcClient* from, const std::string& command, const std::string& target, const std::string& text);
+    void setMeshPublisher(MeshPublisher publisher);
+    void setMeshPresencePublisher(MeshPresencePublisher publisher);
+    void meshPresence(const std::string& peerId, const std::string& channel, bool joined);
+    void meshMessage(const std::string& peerId, const std::string& command,
+                     const std::string& channel, const std::string& text);
     size_t clientCount();
     std::vector<std::string> members(const std::string& channel);
 
@@ -43,6 +54,9 @@ private:
     std::mutex mu_;
     std::map<std::string, IrcClient*> byNick_;                 // lower-case nick
     std::map<std::string, std::set<IrcClient*>> channels_;     // lower-case channel
+    std::map<std::string, std::set<std::string>> meshMembers_; // lower-case channel -> peer IDs
+    MeshPublisher meshPublisher_;
+    MeshPresencePublisher meshPresencePublisher_;
     static std::string lower(std::string s);
     static std::string prefix(const IrcClient* c) { return ":" + c->nick + "!" + c->ident + "@localhost"; }
 };
@@ -79,7 +93,7 @@ private:
     std::mutex mu_;
     bool registered_ = false, closed_ = false;
     std::vector<std::string> pending_;
-    int fd_ = -1;
+    Socket fd_ = -1;
     std::thread thread_;
 };
 

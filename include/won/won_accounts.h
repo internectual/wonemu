@@ -25,6 +25,7 @@ struct AuthResult {
     std::string provider;       // "local", "tribesnext", "server"
     // A TribesNext login keeps the unlocked account key: the robot API acts with it.
     std::shared_ptr<AccountCredentials> credentials;
+    std::string meshPeerId, meshAccountKey;
 };
 
 class AccountBackend {

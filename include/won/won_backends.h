@@ -5,6 +5,7 @@
 //   tribesnext  auth (installed account keys), master (HTTP URL), irc (community data,
 //               optionally relaying chat to an address)
 //   native      auth (the emulator's own accounts), master (heartbeating servers), irc
+//   mesh        master (P2P-advertised servers; requires a configured sidecar)
 //   torque      master (another Torque master, host:port; read only)
 #include "won/won_master.h"
 
@@ -24,7 +25,7 @@ struct Backend {
     ServiceSetting auth, master, irc;
 };
 
-extern const char* const kBackendKinds[3];
+extern const char* const kBackendKinds[4];
 
 // Throws WonError for an unknown kind, a service the kind does not have, a bad address,
 // or a list with no auth provider.

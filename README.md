@@ -76,3 +76,50 @@ injected at run time by the hook (t2launch) or compiled into the engine
 (torch). The only files written into the game folder are a TribesNext account's
 own key stores (`base/public.store` and `base/private.store`), which are account
 data, created when you make or recover an account.
+
+## Serverless P2P backend work
+
+The P2P architecture and compatibility notes are in
+[`docs/p2p-backend.md`](docs/p2p-backend.md). An experimental Go libp2p sidecar
+in [`p2p/`](p2p/) exchanges signed server advertisements, file manifests, and
+channel chat over the mesh. The C++ adapter connects server lists to the
+existing `MasterService` Torque UDP path and bridges IRC channel
+`PRIVMSG`/`NOTICE` events. Mesh authentication and community data are not yet
+integrated into game flows. The C API exposes opt-in
+`.rec`/`.ter` share, list, fetch, and unshare operations when a mesh sidecar is
+configured; [`python/mesh_files.py`](python/mesh_files.py) provides an
+interactive helper that keeps a node online while sharing. The TribesNext
+mesh-auth natives are implemented in the t2launch and Torch hook projects, but
+the client login flow is not connected yet. The API is documented in
+[`docs/mesh-auth-hook-api.md`](docs/mesh-auth-hook-api.md).
+
+### Linux and Windows builds
+
+The CMake targets `won` (static), `won_shared` (C ABI), and `wonemu`
+(the optional CLI) support Linux and Windows. Both platforms require C++20,
+CMake 3.20+, libcurl and SQLite. Windows links Winsock, CNG and Advapi32.
+
+For a Visual Studio x64 build with vcpkg, run the following in PowerShell
+with `VCPKG_INSTALLATION_ROOT` set to the vcpkg directory.
+
+```powershell
+vcpkg install curl:x64-windows sqlite3:x64-windows
+cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Consumers can use `add_subdirectory` and link `won`. Configure the same
+dependencies and architecture for the consuming project. Set
+`WONEMU_BUILD_CLI`, `WONEMU_BUILD_SHARED`, or `WONEMU_BUILD_TESTS` to
+`OFF` as needed. The Windows DLL is `won.dll`.
+
+Some tests use POSIX temporary directories or shell scripts and run only on
+Linux. Windows runs the portable tests, including the IRC relay and master
+socket tests. The optional mesh sidecar uses redirected process pipes on
+Windows. Private key and login files are created with a user and SYSTEM
+DACL on Windows. Keep the state directory in a user-private location.
+
+The retail verifier extraction helper currently reads Linux ELF binaries
+only. Windows PE client binaries use the local root group as a fallback,
+which may not satisfy a retail client that requires its embedded verifier.

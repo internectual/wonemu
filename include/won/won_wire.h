@@ -1,4 +1,5 @@
 #pragma once
+#include "won/platform_socket.h"
 // WON wire framing and socket helpers. Mirrors wonemu.py frame/recv_frame,
 // Reader, wide() and torque_string(). TCP services speak
 //   u32 LE length (including these 4 bytes) | payload
@@ -48,7 +49,7 @@ Bytes utf16leFromUtf8(const std::string& s);
 class FrameSocket {
 public:
     FrameSocket() = default;
-    explicit FrameSocket(int fd) : fd_(fd) {}
+    explicit FrameSocket(Socket fd) : fd_(fd) {}
     FrameSocket(const FrameSocket&) = delete;
     FrameSocket& operator=(const FrameSocket&) = delete;
     FrameSocket(FrameSocket&& o) noexcept : tap(std::move(o.tap)), fd_(o.fd_) { o.fd_ = -1; }
@@ -84,10 +85,10 @@ public:
     std::string peerAddress() const;
     // True for a peer on this host: loopback, or this socket's own address.
     bool fromThisMachine() const;
-    int fd() const { return fd_; }
+    Socket fd() const { return fd_; }
 
 private:
-    int fd_ = -1;
+    Socket fd_ = -1;
 };
 
 // Accept loop with one thread per connection. The handler owns the socket for
@@ -104,7 +105,7 @@ public:
     size_t activeConnections() const { return active_.load(); }
 
 private:
-    int listenFd_ = -1;
+    Socket listenFd_ = -1;
     int port_ = 0;
     std::string error_;
     std::atomic<bool> stopping_{false};
@@ -116,7 +117,7 @@ private:
         std::shared_ptr<std::atomic<bool>> done;
     };
     std::vector<Worker> workers_;
-    std::vector<int> openFds_;
+    std::vector<Socket> openFds_;
     Handler handler_;
 };
 

@@ -1,3 +1,4 @@
+#include "won/platform_socket.h"
 #include "won/won_irc.h"
 
 #include "won/hash.h"
@@ -7,7 +8,6 @@
 #include <algorithm>
 #include <atomic>
 #include <set>
-#include <sys/socket.h>
 #include <chrono>
 
 namespace won {
@@ -27,6 +27,8 @@ void IrcHub::add(IrcClient* c) {
 
 void IrcHub::remove(IrcClient* c) {
     std::vector<std::pair<IrcClient*, std::string>> notify;
+    std::vector<std::string> departed;
+    MeshPresencePublisher publisher;
     {
         std::lock_guard<std::mutex> lock(mu_);
         auto it = byNick_.find(lower(c->nick));
@@ -35,55 +37,141 @@ void IrcHub::remove(IrcClient* c) {
             auto m = channels_.find(ch);
             if (m == channels_.end()) continue;
             m->second.erase(c);
+            bool hasMeshClient = false;
+            for (IrcClient* member : m->second) if (member->meshChat) hasMeshClient = true;
+            if (c->meshChat && !hasMeshClient && !ch.empty() && ch[0] == '#') departed.push_back(ch);
             for (IrcClient* other : m->second) notify.push_back({other, ch});
             if (m->second.empty()) channels_.erase(m);
         }
         c->channels.clear();
         for (auto& n : notify) n.first->send(prefix(c) + " QUIT :Connection closed");
+        publisher = meshPresencePublisher_;
     }
+    if (publisher) for (const std::string& channel : departed) publisher(channel, false);
 }
 
 void IrcHub::join(IrcClient* c, const std::string& channel) {
-    std::lock_guard<std::mutex> lock(mu_);
     const std::string key = lower(channel);
-    channels_[key].insert(c);
-    c->channels.insert(key);
-    std::string names;
-    for (IrcClient* m : channels_[key]) names += (names.empty() ? "" : " ") + m->nick;
-    for (IrcClient* m : channels_[key]) m->send(prefix(c) + " JOIN :" + channel);
-    c->send(std::string(":") + kServer + " 353 " + c->nick + " = " + channel + " :" + names);
-    c->send(std::string(":") + kServer + " 366 " + c->nick + " " + channel + " :End of /NAMES list.");
-    c->send(std::string(":") + kServer + " 331 " + c->nick + " " + channel + " :No topic is set");
+    MeshPresencePublisher publisher;
+    bool announce = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto& members = channels_[key];
+        if (members.count(c)) return;
+        bool hadMeshClient = false;
+        for (IrcClient* member : members) if (member->meshChat) hadMeshClient = true;
+        members.insert(c);
+        c->channels.insert(key);
+        std::string names;
+        for (IrcClient* member : members) names += (names.empty() ? "" : " ") + member->nick;
+        if (c->meshChat) {
+            auto remote = meshMembers_.find(key);
+            if (remote != meshMembers_.end())
+                for (const std::string& peer : remote->second) {
+                    const std::string tag = peer.substr(0, std::min<size_t>(peer.size(), 12));
+                    names += (names.empty() ? "" : " ") + std::string("mesh-") + tag;
+                }
+        }
+        for (IrcClient* member : members) member->send(prefix(c) + " JOIN :" + channel);
+        c->send(std::string(":") + kServer + " 353 " + c->nick + " = " + channel + " :" + names);
+        c->send(std::string(":") + kServer + " 366 " + c->nick + " " + channel + " :End of /NAMES list.");
+        c->send(std::string(":") + kServer + " 331 " + c->nick + " " + channel + " :No topic is set");
+        announce = c->meshChat && !hadMeshClient && channel[0] == '#';
+        if (announce) publisher = meshPresencePublisher_;
+    }
+    if (publisher) publisher(channel, true);
 }
 
 void IrcHub::part(IrcClient* c, const std::string& channel) {
-    std::lock_guard<std::mutex> lock(mu_);
     const std::string key = lower(channel);
-    auto m = channels_.find(key);
-    c->send(prefix(c) + " PART " + channel);
-    if (m == channels_.end()) return;
-    m->second.erase(c);
-    c->channels.erase(key);
-    for (IrcClient* other : m->second) other->send(prefix(c) + " PART " + channel);
-    if (m->second.empty()) channels_.erase(m);
+    MeshPresencePublisher publisher;
+    bool announce = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto m = channels_.find(key);
+        c->send(prefix(c) + " PART " + channel);
+        if (m == channels_.end() || !m->second.count(c)) return;
+        m->second.erase(c);
+        c->channels.erase(key);
+        for (IrcClient* other : m->second) other->send(prefix(c) + " PART " + channel);
+        bool hasMeshClient = false;
+        for (IrcClient* member : m->second) if (member->meshChat) hasMeshClient = true;
+        announce = c->meshChat && !hasMeshClient && channel[0] == '#';
+        if (announce) publisher = meshPresencePublisher_;
+        if (m->second.empty()) channels_.erase(m);
+    }
+    if (publisher) publisher(channel, false);
 }
 
 bool IrcHub::message(IrcClient* from, const std::string& command, const std::string& target, const std::string& text) {
-    std::lock_guard<std::mutex> lock(mu_);
-    const std::string line = prefix(from) + " " + command + " " + target + " " + text;
-    // The sender sees its own line echoed back, as the stock client expects.
-    from->send(line);
-    if (!target.empty() && (target[0] == '#' || target[0] == '&')) {
-        auto m = channels_.find(lower(target));
-        if (m == channels_.end()) return false;
-        for (IrcClient* other : m->second)
-            if (other != from) other->send(line);
-        return true;
+    MeshPublisher publisher;
+    bool delivered = false, channelMessage = !target.empty() && (target[0] == '#' || target[0] == '&');
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        const std::string line = prefix(from) + " " + command + " " + target + " " + text;
+        // The sender sees its own line echoed back, as the stock client expects.
+        from->send(line);
+        if (channelMessage) {
+            auto m = channels_.find(lower(target));
+            if (m != channels_.end()) {
+                for (IrcClient* other : m->second)
+                    if (other != from) other->send(line);
+                delivered = true;
+                if (m->second.count(from) && from->meshChat && target[0] == '#' &&
+                    (command == "PRIVMSG" || command == "NOTICE"))
+                    publisher = meshPublisher_;
+            }
+        } else {
+            auto it = byNick_.find(lower(target));
+            if (it != byNick_.end()) {
+                if (it->second != from) it->second->send(line);
+                delivered = true;
+            }
+        }
     }
-    auto it = byNick_.find(lower(target));
-    if (it == byNick_.end()) return false;
-    if (it->second != from) it->second->send(line);
-    return true;
+    if (publisher) publisher(command, target, text);
+    return delivered;
+}
+
+void IrcHub::setMeshPublisher(MeshPublisher publisher) {
+    std::lock_guard<std::mutex> lock(mu_);
+    meshPublisher_ = std::move(publisher);
+}
+
+void IrcHub::setMeshPresencePublisher(MeshPresencePublisher publisher) {
+    std::lock_guard<std::mutex> lock(mu_);
+    meshPresencePublisher_ = std::move(publisher);
+}
+
+void IrcHub::meshPresence(const std::string& peerId, const std::string& channel, bool joined) {
+    if (peerId.empty() || channel.size() < 2 || channel[0] != '#') return;
+    const std::string key = lower(channel);
+    const std::string tag = peerId.substr(0, std::min<size_t>(peerId.size(), 12));
+    const std::string nick = "mesh-" + tag;
+    std::lock_guard<std::mutex> lock(mu_);
+    auto& peers = meshMembers_[key];
+    const bool changed = joined ? peers.insert(peerId).second : peers.erase(peerId) != 0;
+    if (!changed) return;
+    const std::string line = ":" + nick + "!p2p-" + tag + "@mesh " + (joined ? "JOIN :" : "PART ") + channel;
+    auto members = channels_.find(key);
+    if (members != channels_.end())
+        for (IrcClient* client : members->second)
+            if (client->meshChat) client->send(line);
+    if (peers.empty()) meshMembers_.erase(key);
+}
+
+void IrcHub::meshMessage(const std::string& peerId, const std::string& command,
+                         const std::string& channel, const std::string& text) {
+    if (peerId.empty() || channel.empty() || channel[0] != '#' ||
+        (command != "PRIVMSG" && command != "NOTICE")) return;
+    const std::string tag = peerId.substr(0, std::min<size_t>(peerId.size(), 12));
+    const std::string nick = "mesh-" + tag;
+    const std::string line = ":" + nick + "!p2p-" + tag + "@mesh " + command + " " + channel + " " + text;
+    std::lock_guard<std::mutex> lock(mu_);
+    auto members = channels_.find(lower(channel));
+    if (members == channels_.end()) return;
+    for (IrcClient* client : members->second)
+        if (client->meshChat) client->send(line);
 }
 
 size_t IrcHub::clientCount() {
@@ -214,7 +302,7 @@ void IrcRelay::sendLine(const std::string& line) {
     const std::string data = line + "\r\n";
     size_t sent = 0;
     while (sent < data.size()) {
-        ssize_t n = ::send(fd_, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+        auto n = socketSend(fd_, data.data() + sent, data.size() - sent);
         if (n <= 0) return;
         sent += (size_t)n;
     }
@@ -240,7 +328,7 @@ void IrcRelay::close() {
     std::lock_guard<std::mutex> lock(mu_);
     if (closed_) return;
     closed_ = true;
-    if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);  // unblocks the reader; run() closes the descriptor
+    if (fd_ >= 0) ::shutdown(fd_, kShutdownBoth);  // unblocks the reader; run() closes the descriptor
 }
 
 void IrcRelay::run() {
@@ -353,6 +441,7 @@ void handleIrcConnection(Emulator& emu, FrameSocket& sock, const std::string& pe
     sock.setTimeout(30000);
 
     IrcClient client;
+    client.meshChat = session.chatKind == "mesh";
     client.send = [&](const std::string& line) {
         try { sendRaw(line); } catch (const WonError&) {}
     };
@@ -365,6 +454,7 @@ void handleIrcConnection(Emulator& emu, FrameSocket& sock, const std::string& pe
     dbSession.provider = session.provider;
     dbSession.userId = session.userId;
     dbSession.community = session.community;
+    dbSession.meshChat = session.chatKind == "mesh" && session.community == "native";
     dbSession.credentials = session.tribesnext;
     // Chat goes to an upstream IRC network when this session's chat backend is a remote TribesNext server.
     std::unique_ptr<IrcRelay> relay;
@@ -524,7 +614,7 @@ void handleIrcConnection(Emulator& emu, FrameSocket& sock, const std::string& pe
                         } catch (const WonError&) {}
                     }
                 }
-                client.nick = session.username;
+                client.nick = session.meshAlias.empty() ? session.username : session.meshAlias;
                 for (char& c : client.nick) if (c == ' ') c = '_';
                 client.ident = std::to_string(session.userId);
                 sendRaw(std::string(":") + IrcHub::kServer + " CHALRESP_REPLY " + client.nick + " " + client.ident + " " +
@@ -547,6 +637,7 @@ void handleIrcConnection(Emulator& emu, FrameSocket& sock, const std::string& pe
                     };
                     cb.lost = [&](bool wasRegistered) {
                         relayActive = false;
+                        client.meshChat = true;
                         std::string nick;
                         {
                             std::lock_guard<std::mutex> lock(relayNickMu);
@@ -564,6 +655,7 @@ void handleIrcConnection(Emulator& emu, FrameSocket& sock, const std::string& pe
                         relayActive = true;
                         logIrc("irc_relay_started");
                     } catch (const WonError&) {
+                        client.meshChat = true;
                         logIrc("irc_relay_unavailable");
                     }
                 }

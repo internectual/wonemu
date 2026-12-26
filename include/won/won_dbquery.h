@@ -20,6 +20,7 @@ struct DbSession {
     std::string lastProfileUsername;  // the profile most recently returned (legacy tabs reuse it)
     std::string community = "native";  // which community answers this session: "native" | "tribesnext"
     std::shared_ptr<AccountCredentials> credentials;  // a TribesNext login's unlocked account key
+    bool meshChat = false;
 };
 
 struct DbQuery {

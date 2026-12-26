@@ -159,6 +159,21 @@ def _load_lib():
     lib.won_emulator_port.argtypes = [c_void_p, c_int]
     lib.won_emulator_port.restype = c_int
 
+    lib.won_emulator_mesh_share_file.argtypes = [c_void_p, c_char_p, ptr_char_p, ptr_char_p]
+    lib.won_emulator_mesh_share_file.restype = c_int
+    lib.won_emulator_mesh_list_files.argtypes = [c_void_p, ptr_char_p, ptr_char_p]
+    lib.won_emulator_mesh_list_files.restype = c_int
+    lib.won_emulator_mesh_fetch_file.argtypes = [c_void_p, c_char_p, c_char_p, c_char_p, ptr_char_p, ptr_char_p]
+    lib.won_emulator_mesh_fetch_file.restype = c_int
+    lib.won_emulator_mesh_unshare_file.argtypes = [c_void_p, c_char_p, ptr_char_p, ptr_char_p]
+    lib.won_emulator_mesh_unshare_file.restype = c_int
+    lib.won_emulator_mesh_auth_begin.argtypes = [c_void_p, c_char_p, c_char_p, c_char_p, ptr_char_p, ptr_char_p]
+    lib.won_emulator_mesh_auth_begin.restype = c_int
+    lib.won_emulator_mesh_auth_complete.argtypes = [c_void_p, c_char_p, c_char_p, ptr_char_p, ptr_char_p]
+    lib.won_emulator_mesh_auth_complete.restype = c_int
+    lib.won_emulator_mesh_servers_json.argtypes = [c_void_p]
+    lib.won_emulator_mesh_servers_json.restype = c_void_p
+
     _LIB = lib
     return lib
 
@@ -182,6 +197,17 @@ def _call_json(fn_name: str, *args: str | None):
     if rc != 0:
         raise ValueError(_take_string(err_ptr.value) or f"{fn_name} failed")
     return _take_string(out_ptr.value)
+
+
+def _emulator_mesh_json(handle, fn_name: str, *args: str) -> dict:
+    lib = _load_lib()
+    out_ptr = ctypes.c_void_p()
+    err_ptr = ctypes.c_void_p()
+    encoded = [arg.encode("utf-8") for arg in args]
+    rc = getattr(lib, fn_name)(handle, *encoded, ctypes.byref(out_ptr), ctypes.byref(err_ptr))
+    if rc != 0:
+        raise ValueError(_take_string(err_ptr.value) or f"{fn_name} failed")
+    return json.loads(_take_string(out_ptr.value))
 
 
 IDENTITY: bytes = _load_lib().won_identity()
@@ -280,6 +306,41 @@ class Emulator:
 
     def identity(self) -> dict:
         return json.loads(_take_string(_load_lib().won_emulator_identity_json(self._handle)))
+
+    def mesh_share_file(self, path: str | os.PathLike) -> dict:
+        """Explicitly share one local .rec or .ter file; hashing blocks this call."""
+        return _emulator_mesh_json(self._handle, "won_emulator_mesh_share_file", os.fsdecode(path))
+
+    def mesh_list_files(self) -> dict:
+        """Return the currently cached mesh file manifests."""
+        return _emulator_mesh_json(self._handle, "won_emulator_mesh_list_files")
+
+    def mesh_fetch_file(self, owner: str, sha256: str, destination: str | os.PathLike) -> dict:
+        """Fetch a selected manifest into an existing directory; this call blocks."""
+        return _emulator_mesh_json(
+            self._handle, "won_emulator_mesh_fetch_file", owner, sha256, os.fsdecode(destination)
+        )
+
+    def mesh_unshare_file(self, sha256: str) -> dict:
+        """Stop sharing a file previously shared by this mesh node."""
+        return _emulator_mesh_json(self._handle, "won_emulator_mesh_unshare_file", sha256)
+
+    def mesh_auth_begin(self, server_peer_id: str, certificate: str, client_nonce: str) -> dict:
+        """Open a mesh login challenge; keep the account private key in the client hook."""
+        return _emulator_mesh_json(
+            self._handle, "won_emulator_mesh_auth_begin", server_peer_id, certificate, client_nonce
+        )
+
+    def mesh_auth_complete(self, challenge_id: str, proof: str) -> dict:
+        """Complete a mesh challenge with a proof produced by the client hook."""
+        return _emulator_mesh_json(
+            self._handle, "won_emulator_mesh_auth_complete", challenge_id, proof
+        )
+
+    def mesh_servers(self) -> list[dict]:
+        """Return cached mesh servers with their authenticated owner peer IDs."""
+        payload = json.loads(_take_string(_load_lib().won_emulator_mesh_servers_json(self._handle)))
+        return payload.get("servers", [])
 
 
 def control_host(bind_address: str) -> str:

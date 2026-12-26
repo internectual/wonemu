@@ -140,12 +140,27 @@ void handleAuthConnection(Emulator& emu, FrameSocket& sock, const std::string& p
             if (!r.atEnd()) throw WonError("Trailing bytes in auth challenge response");
             Bytes response = decryptWonCryptTransform(sessionKey, cipher);
             if (response == Bytes{0} && !loginName.empty()) {
-                const uint32_t userId = identity.userId ? identity.userId : localAuthUserId(loginName);
-                identity.tribes = emu.authInfoTribes(loginName, identity.provider, identity.credentials.get());
+                uint32_t userId = identity.userId ? identity.userId : localAuthUserId(loginName);
+                const std::string account = identity.meshAccountKey.empty() ? loginName : identity.meshAccountKey;
+                if (identity.provider == "mesh") {
+                    try {
+                        const auto p = emu.community()->ensureProfile(account, userId);
+                        if (p.userId < 1 || p.userId > UINT32_MAX) throw WonError("Invalid mesh profile ID");
+                        userId = (uint32_t)p.userId;
+                        if (p.displayName == account)
+                            emu.community()->updateProfile(account, userId, {{"display_name", loginName}});
+                    } catch (const WonError&) {
+                        sock.sendFrame(statusFrame(-1));
+                        return;
+                    }
+                }
+                identity.tribes = emu.authInfoTribes(account, identity.provider, identity.credentials.get());
                 Auth1Reply a = auth1LoginReply(emu.keys(), sessionKey, loginName, (int64_t)time(nullptr),
                                                nullptr, userId, identity.tribes);
                 AuthSession s;
-                s.username = loginName;
+                s.username = account;
+                s.meshPeerId = identity.meshPeerId;
+                if (!identity.meshPeerId.empty()) s.meshAlias = loginName;
                 s.userId = userId;
                 s.sessionKey = sessionKey;
                 s.reply = a.reply;
@@ -154,7 +169,7 @@ void handleAuthConnection(Emulator& emu, FrameSocket& sock, const std::string& p
                 s.tribesnext = identity.credentials;
                 emu.sessionBackends(identity.provider, identity.credentials != nullptr, s.community, s.chatKind, s.chatAddress);
                 // A native community session has a profile from its first login.
-                if (s.community == "native" && identity.provider != "server") {
+                if (s.community == "native" && identity.provider != "server" && identity.provider != "mesh") {
                     try { emu.community()->ensureProfile(loginName, emu.authUserId(loginName, identity.provider)); } catch (const WonError&) {}
                 }
                 emu.registerAuthSession(peerIp, s);

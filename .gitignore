@@ -1,4 +1,6 @@
 /build/
+/build-p2p/
+/p2p/won-mesh
 __pycache__/
 *.pyc
 .pytest_cache/

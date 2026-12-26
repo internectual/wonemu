@@ -1,3 +1,4 @@
+#include "won/platform_file.h"
 #include "won/community_store.h"
 
 #include "community_schema.h"
@@ -7,7 +8,6 @@
 #include <cstring>
 #include <ctime>
 #include <sqlite3.h>
-#include <sys/stat.h>
 
 namespace won {
 
@@ -73,7 +73,7 @@ CommunityStore::CommunityStore(const std::string& path) {
         size_t slash = path.rfind('/');
         if (slash != std::string::npos && slash > 0) {
             const std::string dir = path.substr(0, slash);
-            mkdir(dir.c_str(), 0700);
+            makeDirectory(dir.c_str(), 0700);
         }
     }
     if (sqlite3_open_v2(path.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
@@ -108,7 +108,7 @@ CommunityStore::CommunityStore(const std::string& path) {
         Stmt s(db_, "UPDATE profiles SET graphic = ? WHERE graphic = ''", {kDefaultProfileGraphic});
         s.step();
     }
-    if (path != ":memory:") chmod(path.c_str(), 0600);
+    if (path != ":memory:") restrictFile(path.c_str(), 0600);
 }
 
 CommunityStore::~CommunityStore() {

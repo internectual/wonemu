@@ -1,3 +1,5 @@
+#include "won/platform_file.h"
+#include "won/platform_process.h"
 // torch_wonemu: the WON emulator as its own process, with the command line,
 // control channel (identity probe, STOP) and state directory of t2launch's
 // wonemu.py, so a launcher can run this in its place.
@@ -14,11 +16,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
 #include <thread>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 using namespace won;
 
@@ -33,13 +36,21 @@ std::string envOr(const char* name, const std::string& fallback) {
     return v && *v ? v : fallback;
 }
 
-std::string homeDir() { return envOr("HOME", "/tmp"); }
+std::string homeDir() {
+#ifdef _WIN32
+    return envOr("USERPROFILE", ".");
+#else
+    return envOr("HOME", "/tmp");
+#endif
+}
 
 struct Options {
     std::string action;  // "", ensure, stop, reserve, cdkey
     std::string reserveUser;
     std::string logDir, clientBinary, authKeyProfile, privateStore, communityDb;
     std::string backends, masterSources, masterBackend, bindAddress, advertiseAddress, tribesnextUrl, motdEditors;
+    std::string meshSidecar, meshListen = "/ip4/0.0.0.0/tcp/0";
+    std::vector<std::string> meshBootstrapPeers;
     std::string cdKeyPolicy, cdKeyProduct;
     int basePort = 0;
     int ports[5] = {-1, -1, -1, -1, -1};
@@ -61,9 +72,12 @@ void usage(FILE* out) {
             "  --auth-key-profile P        compat | native (T2LAUNCH_AUTH_KEY_PROFILE)\n"
             "  --private-store FILE        TribesNext private.store (default base/private.store beside the binary)\n"
             "  --community-db FILE         SQLite community database (default LOG_DIR/community.sqlite3)\n"
-            "  --backends JSON             ordered backend list [{kind, auth, master, irc}] (T2LAUNCH_WON_BACKENDS)\n"
-            "  --master-sources LIST       e.g. tribesnext=URL,lan,torque=HOST:PORT (T2LAUNCH_MASTER_SOURCES)\n"
+            "  --backends JSON             ordered list [{kind, auth, master, irc}], including mesh master source\n"
+            "  --master-sources LIST       e.g. tribesnext=URL,lan,mesh,torque=HOST:PORT (T2LAUNCH_MASTER_SOURCES)\n"
             "  --master-backend B          local | tribesnext | hybrid (T2LAUNCH_MASTER_BACKEND)\n"
+            "  --mesh-sidecar FILE         enable P2P server-list sharing through this won-mesh executable\n"
+            "  --mesh-listen MULTIADDR     libp2p listen address (default /ip4/0.0.0.0/tcp/0)\n"
+            "  --mesh-bootstrap MULTIADDR  bootstrap peer address; may be repeated\n"
             "  --bind-address A            address the services listen on (T2LAUNCH_WON_BIND)\n"
             "  --advertise-address A       address the directory gives clients (T2LAUNCH_WON_ADVERTISE)\n"
             "  --base-port N               directory port; auth, DBProxy, IRC and master follow (T2LAUNCH_WON_BASE_PORT)\n"
@@ -78,13 +92,30 @@ void usage(FILE* out) {
 }
 
 bool parseArgs(int argc, char** argv, Options& o) {
+#ifdef _WIN32
+    o.logDir = envOr("LOCALAPPDATA", homeDir() + "/AppData/Local") + "/t2launch/wonemu";
+    o.clientBinary = "";
+#else
     o.logDir = envOr("XDG_STATE_HOME", homeDir() + "/.local/state") + "/t2launch/wonemu";
     o.clientBinary = homeDir() + "/t2-linux/tribes2.dynamic";
+#endif
     o.authKeyProfile = envOr("T2LAUNCH_AUTH_KEY_PROFILE", "compat");
     o.backends = envOr("T2LAUNCH_WON_BACKENDS", "");
     o.masterSources = envOr("T2LAUNCH_MASTER_SOURCES", "");
     o.masterBackend = envOr("T2LAUNCH_MASTER_BACKEND", "hybrid");
     o.bindAddress = envOr("T2LAUNCH_WON_BIND", "127.0.0.1");
+    o.meshSidecar = envOr("T2LAUNCH_WON_MESH_SIDECAR", "");
+    const std::string meshBootstrap = envOr("T2LAUNCH_WON_MESH_BOOTSTRAP", "");
+    if (!meshBootstrap.empty()) {
+        size_t begin = 0;
+        while (begin < meshBootstrap.size()) {
+            const size_t end = meshBootstrap.find(',', begin);
+            const std::string address = meshBootstrap.substr(begin, end == std::string::npos ? end : end - begin);
+            if (!address.empty()) o.meshBootstrapPeers.push_back(address);
+            if (end == std::string::npos) break;
+            begin = end + 1;
+        }
+    }
     o.advertiseAddress = envOr("T2LAUNCH_WON_ADVERTISE", "");
     o.basePort = atoi(envOr("T2LAUNCH_WON_BASE_PORT", "0").c_str());
     o.tribesnextUrl = envOr("T2LAUNCH_TRIBESNEXT_MASTER_URL", kTribesNextMasterUrl);
@@ -113,6 +144,9 @@ bool parseArgs(int argc, char** argv, Options& o) {
         else if (a == "--backends") { if (!value(o.backends)) return false; }
         else if (a == "--master-sources") { if (!value(o.masterSources)) return false; }
         else if (a == "--master-backend") { if (!value(o.masterBackend)) return false; }
+        else if (a == "--mesh-sidecar") { if (!value(o.meshSidecar)) return false; }
+        else if (a == "--mesh-listen") { if (!value(o.meshListen)) return false; }
+        else if (a == "--mesh-bootstrap") { std::string v; if (!value(v)) return false; o.meshBootstrapPeers.push_back(v); }
         else if (a == "--bind-address") { if (!value(o.bindAddress)) return false; }
         else if (a == "--advertise-address") { if (!value(o.advertiseAddress)) return false; }
         else if (a == "--tribesnext-master-url") { if (!value(o.tribesnextUrl)) return false; }
@@ -146,15 +180,24 @@ bool parseArgs(int argc, char** argv, Options& o) {
 }
 
 std::string resolvePath(const std::string& p) {
+#ifdef _WIN32
+    std::error_code ec;
+    auto path = std::filesystem::absolute(std::filesystem::u8path(p), ec);
+    if (ec) return p;
+    auto utf8 = path.lexically_normal().u8string();
+    return std::string(utf8.begin(), utf8.end());
+#else
     char buf[4096];
     if (realpath(p.c_str(), buf)) return buf;
     const size_t slash = p.rfind('/');
     if (slash != std::string::npos && realpath(p.substr(0, slash).c_str(), buf)) return std::string(buf) + p.substr(slash);
     return p;
+#endif
 }
 
+static std::string selfExe(const char* argv0);
 std::string selfSha256() {
-    std::string path = "/proc/self/exe";
+    std::string path = selfExe(nullptr);
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return "unknown";
     Bytes data;
@@ -166,7 +209,7 @@ std::string selfSha256() {
 }
 
 std::string dirOf(const std::string& p) {
-    const size_t slash = p.rfind('/');
+    const size_t slash = p.find_last_of("/\\");
     return slash == std::string::npos ? "." : p.substr(0, slash);
 }
 
@@ -193,9 +236,13 @@ EmulatorConfig buildConfig(const Options& o) {
     cfg.backends = resolveBackends(o);
     cfg.autoBackends = true;
     cfg.tribesnextMasterUrl = o.tribesnextUrl;
+    cfg.meshSidecar = o.meshSidecar;
+    cfg.meshListen = o.meshListen;
+    cfg.meshBootstrapPeers = o.meshBootstrapPeers;
     cfg.cdKeyPolicy = parseCdKeyPolicy(o.cdKeyPolicy, CdKeyPolicy::Strict);
     cfg.cdKeyProduct = o.cdKeyProduct;
-    const std::string privateStore = o.privateStore.empty() ? dirOf(o.clientBinary) + "/base/private.store" : o.privateStore;
+    const std::string privateStore = !o.privateStore.empty() ? o.privateStore :
+        o.clientBinary.empty() ? o.logDir + "/private.store" : dirOf(o.clientBinary) + "/base/private.store";
     cfg.tribesnextStoreDirs = {dirOf(resolvePath(privateStore))};
     cfg.clientBinary = o.clientBinary;
     cfg.implementation = selfSha256();
@@ -209,14 +256,13 @@ EmulatorConfig buildConfig(const Options& o) {
         p = c + 1;
     }
     // The root group a retail client verifies against, read from its binary when it is there.
-    struct stat st;
-    if (stat(o.clientBinary.c_str(), &st) == 0) {
+    if (std::filesystem::exists(o.clientBinary)) {
         try {
             cfg.rootGroup = verifierGroupFromElf(o.clientBinary);
         } catch (const WonError& e) {
             fprintf(stderr, "[wonemu] %s: %s; using the local root group\n", o.clientBinary.c_str(), e.what());
         }
-    } else {
+    } else if (!o.clientBinary.empty()) {
         fprintf(stderr, "[wonemu] %s not found; retail clients need its root group, using the local one\n", o.clientBinary.c_str());
     }
     return cfg;
@@ -260,7 +306,7 @@ void onSignal(int) { g_signalled = 1; }
 static void makeStateDir(const std::string& dir) {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    chmod(dir.c_str(), 0700);
+    restrictFile(dir.c_str(), 0700);
 }
 
 int runForeground(const Options& o) {
@@ -273,7 +319,9 @@ int runForeground(const Options& o) {
     fflush(stdout);
     signal(SIGTERM, onSignal);
     signal(SIGINT, onSignal);
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#endif
     std::thread watcher([&] {
         while (!g_signalled && !emu.stopRequested()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         emu.requestStop();
@@ -290,7 +338,8 @@ std::string expectedIdentityMismatch(const Options& o, const std::string& reply,
     Json expected = Json::parse(probe.identityJson());
     for (const char* key : {"empty_directory", "stage", "verifier_sha256", "auth_key_sha256", "implementation_sha256",
                             "refresh_tribesnext", "account_creation", "motd_editors", "private_store_path_sha256",
-                            "community_db_path_sha256", "backends", "bind_address", "advertise_address"}) {
+                            "community_db_path_sha256", "backends", "bind_address", "advertise_address", "mesh_sidecar",
+                            "mesh_listen", "mesh_bootstrap"}) {
         const Json* a = running.find(key);
         const Json* b = expected.find(key);
         if (!a || !b || a->dump() != b->dump()) return key;
@@ -305,12 +354,22 @@ std::string expectedIdentityMismatch(const Options& o, const std::string& reply,
 }
 
 static std::string selfExe(const char* argv0) {
+#ifdef _WIN32
+    std::wstring buf(32768, L'\0');
+    DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (n && n < buf.size()) {
+        buf.resize(n);
+        auto utf8 = std::filesystem::path(buf).u8string();
+        return std::string(utf8.begin(), utf8.end());
+    }
+#else
     char buf[4096];
     const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n > 0) {
         buf[n] = '\0';
         return buf;
     }
+#endif
     return argv0 ? argv0 : "wonemu";
 }
 
@@ -322,6 +381,7 @@ int ensure(const Options& o, const char* self) {
     // Keys are provisioned by start(); do it on a probe with ephemeral ports so the identity hashes match.
     EmulatorConfig probeCfg = cfg;
     for (int& p : probeCfg.ports) p = 0;
+    probeCfg.identityProbe = true;
     Emulator probe(probeCfg);
     probe.start();
     const int directoryPort = o.ports[0];
@@ -341,7 +401,7 @@ int ensure(const Options& o, const char* self) {
             probe.stop();
             return 1;
         }
-        for (int i = 0; i < 50 && !health(directoryPort, o.bindAddress).empty(); ++i) usleep(100000);
+        for (int i = 0; i < 50 && !health(directoryPort, o.bindAddress).empty(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         if (!health(directoryPort, o.bindAddress).empty()) {
             fprintf(stderr, "Existing wonemu did not stop; stop it before switching configuration\n");
             probe.stop();
@@ -352,47 +412,80 @@ int ensure(const Options& o, const char* self) {
     // Start a detached copy of ourselves running in the foreground mode.
     const std::string exePath = selfExe(self);
     const std::string logPath = o.logDir + "/wonemu.log";
+    std::vector<std::string> args = {exePath, "--log-dir", o.logDir, "--client-binary", o.clientBinary, "--auth-key-profile",
+                                     o.authKeyProfile, "--community-db", cfg.communityDb, "--bind-address", o.bindAddress,
+                                     "--tribesnext-master-url", o.tribesnextUrl, "--backends", formatBackends(cfg.backends),
+                                     "--cd-key-policy", o.cdKeyPolicy, "--cd-key-product", o.cdKeyProduct,
+                                     "--private-store", cfg.tribesnextStoreDirs[0] + "/private.store"};
+    if (!o.meshSidecar.empty()) { args.push_back("--mesh-sidecar"); args.push_back(o.meshSidecar); }
+    if (!o.meshListen.empty()) { args.push_back("--mesh-listen"); args.push_back(o.meshListen); }
+    for (const std::string& peer : o.meshBootstrapPeers) { args.push_back("--mesh-bootstrap"); args.push_back(peer); }
+    if (!o.advertiseAddress.empty()) { args.push_back("--advertise-address"); args.push_back(o.advertiseAddress); }
+    for (int s = 0; s < 5; ++s) { args.push_back(std::string("--") + kServiceNames[s] + "-port"); args.push_back(std::to_string(o.ports[s])); }
+    if (o.refresh) args.push_back("--refresh-tribesnext");
+    if (!o.accountCreation) args.push_back("--no-account-creation");
+    if (!o.motdEditors.empty()) { args.push_back("--motd-editors"); args.push_back(o.motdEditors); }
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE log = CreateFileW(std::filesystem::u8path(logPath).c_str(), FILE_APPEND_DATA,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    if (log == INVALID_HANDLE_VALUE || nul == INVALID_HANDLE_VALUE) {
+        if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+        if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+        fprintf(stderr, "Cannot open service log or input\n");
+        return 1;
+    }
+    HANDLE child = startWindowsProcess(args, nul, log, log, CREATE_NO_WINDOW);
+    CloseHandle(nul); CloseHandle(log);
+    if (!child) { fprintf(stderr, "Cannot start wonemu\n"); return 1; }
+#else
     pid_t pid = fork();
     if (pid < 0) { perror("fork"); return 1; }
     if (pid == 0) {
         setsid();
         int fd = open(logPath.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0600);
         int nul = open("/dev/null", O_RDONLY);
-        dup2(nul, 0);
-        dup2(fd, 1);
-        dup2(fd, 2);
-        std::vector<std::string> args = {exePath, "--log-dir", o.logDir, "--client-binary", o.clientBinary, "--auth-key-profile",
-                                         o.authKeyProfile, "--community-db", cfg.communityDb, "--bind-address", o.bindAddress,
-                                         "--tribesnext-master-url", o.tribesnextUrl, "--backends", formatBackends(cfg.backends),
-                                         "--cd-key-policy", o.cdKeyPolicy, "--cd-key-product", o.cdKeyProduct,
-                                         "--private-store", cfg.tribesnextStoreDirs[0] + "/private.store"};
-        if (!o.advertiseAddress.empty()) { args.push_back("--advertise-address"); args.push_back(o.advertiseAddress); }
-        for (int s = 0; s < 5; ++s) { args.push_back(std::string("--") + kServiceNames[s] + "-port"); args.push_back(std::to_string(o.ports[s])); }
-        if (o.refresh) args.push_back("--refresh-tribesnext");
-        if (!o.accountCreation) args.push_back("--no-account-creation");
-        if (!o.motdEditors.empty()) { args.push_back("--motd-editors"); args.push_back(o.motdEditors); }
+        if (fd < 0 || nul < 0) _exit(127);
+        dup2(nul, 0); dup2(fd, 1); dup2(fd, 2);
+        close(nul); close(fd);
         std::vector<char*> cargs;
         for (std::string& a : args) cargs.push_back(a.data());
         cargs.push_back(nullptr);
         execvp(exePath.c_str(), cargs.data());
         _exit(127);
     }
+#endif
     for (int i = 0; i < 50; ++i) {
         const std::string up = health(directoryPort, o.bindAddress);
         if (!up.empty()) {
             printf("[wonemu] Ready (PID %lld); logs: %s\n", (long long)Json::parse(up).find("pid")->asInt(), o.logDir.c_str());
+#ifdef _WIN32
+            CloseHandle(child);
+#endif
             return 0;
         }
+#ifdef _WIN32
+        if (WaitForSingleObject(child, 0) == WAIT_OBJECT_0) {
+            CloseHandle(child);
+#else
         int status = 0;
         if (waitpid(pid, &status, WNOHANG) == pid) {
+#endif
             if (!health(directoryPort, o.bindAddress).empty()) return 0;
             fprintf(stderr, "wonemu failed to bind/start; see %s\n", logPath.c_str());
             return 1;
         }
-        usleep(100000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+#ifdef _WIN32
+    TerminateProcess(child, 1);
+    WaitForSingleObject(child, INFINITE);
+    CloseHandle(child);
+#else
     kill(pid, SIGTERM);
     waitpid(pid, nullptr, 0);
+#endif
     fprintf(stderr, "wonemu readiness timeout; see %s\n", logPath.c_str());
     return 1;
 }

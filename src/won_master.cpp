@@ -1,18 +1,13 @@
+#include "won/platform_socket.h"
 #include "won/won_master.h"
 
 #include "won/hash.h"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <cerrno>
 #include <cstring>
 #include <curl/curl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <set>
-#include <sys/socket.h>
-#include <unistd.h>
 
 namespace won {
 
@@ -170,6 +165,8 @@ std::vector<MasterSource> parseMasterSources(const std::string& spec, const std:
         MasterSource s;
         if (kind == "lan") {
             s.kind = MasterSource::Kind::Lan;
+        } else if (kind == "mesh") {
+            s.kind = MasterSource::Kind::Mesh;
         } else if (kind == "tribesnext") {
             s.kind = MasterSource::Kind::TribesNext;
             s.address = address.empty() ? tribesnextUrl : address;
@@ -199,7 +196,10 @@ std::string formatMasterSources(const std::vector<MasterSource>& sources) {
     std::string out;
     for (const MasterSource& s : sources) {
         if (!out.empty()) out += ",";
-        out += s.kind == MasterSource::Kind::Lan ? "lan" : s.kind == MasterSource::Kind::TribesNext ? "tribesnext" : "torque";
+        if (s.kind == MasterSource::Kind::Lan) out += "lan";
+        else if (s.kind == MasterSource::Kind::Mesh) out += "mesh";
+        else if (s.kind == MasterSource::Kind::TribesNext) out += "tribesnext";
+        else out += "torque";
         if (!s.address.empty()) out += "=" + s.address;
     }
     return out;
@@ -328,6 +328,7 @@ std::string tribesNextHeartbeatPath(const std::string& ip, int port) {
 
 static std::vector<Bytes> torqueExchange(const std::string& address, const Bytes& request, uint8_t replyType,
                                          int timeoutMs) {
+    if (!ensureSockets()) throw WonError("socket initialization failed");
     size_t colon = address.rfind(':');
     if (colon == std::string::npos) throw WonError("Expected host:port");
     addrinfo hints{};
@@ -336,24 +337,23 @@ static std::vector<Bytes> torqueExchange(const std::string& address, const Bytes
     addrinfo* res = nullptr;
     if (getaddrinfo(address.substr(0, colon).c_str(), address.substr(colon + 1).c_str(), &hints, &res) != 0 || !res)
         throw WonError("cannot resolve " + address);
-    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    Socket fd = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0 || ::connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
         freeaddrinfo(res);
-        if (fd >= 0) ::close(fd);
+        if (fd >= 0) closeSocket(fd);
         throw WonError("cannot reach " + address);
     }
     freeaddrinfo(res);
-    ::send(fd, request.data(), request.size(), 0);
+    socketSend(fd, request.data(), request.size());
     std::map<uint32_t, Bytes> pages;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     std::vector<Bytes> single;
     for (;;) {
         auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
         if (left <= 0) break;
-        pollfd p{fd, POLLIN, 0};
-        if (poll(&p, 1, (int)std::max<long>(left, 50)) <= 0) break;
+        if (!waitSocket(fd, false, (int)std::max<long>(left, 50))) break;
         uint8_t buf[kTorqueMasterPacketMax + 64];
-        ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+        auto n = socketRecv(fd, buf, sizeof buf);
         if (n < 6) continue;
         Bytes data(buf, buf + n);
         if (data[0] != replyType || memcmp(&data[2], &request[2], 4) != 0) continue;
@@ -365,7 +365,7 @@ static std::vector<Bytes> torqueExchange(const std::string& address, const Bytes
         pages[data[6]] = data;
         if (data[7] && pages.size() >= data[7]) break;
     }
-    ::close(fd);
+    closeSocket(fd);
     if (replyType != 8) return single;
     std::vector<Bytes> out;
     for (auto& kv : pages) out.push_back(kv.second);
@@ -433,6 +433,15 @@ void MasterService::expireLocked() {
             ++it;
         }
     }
+    for (auto it = meshServers_.begin(); it != meshServers_.end();) {
+        auto& owners = it->second;
+        for (auto owner = owners.begin(); owner != owners.end();) {
+            if (owner->second.expires <= now) owner = owners.erase(owner);
+            else ++owner;
+        }
+        if (owners.empty()) it = meshServers_.erase(it);
+        else ++it;
+    }
 }
 
 std::vector<MasterService::LiveServer> MasterService::liveServers() {
@@ -441,7 +450,46 @@ std::vector<MasterService::LiveServer> MasterService::liveServers() {
     std::vector<LiveServer> out;
     const auto now = std::chrono::steady_clock::now();
     for (const auto& kv : servers_)
-        out.push_back({kv.first, kv.second.info, std::chrono::duration<double>(now - kv.second.last).count()});
+        out.push_back({kv.first, kv.second.info, std::chrono::duration<double>(now - kv.second.last).count(), false, {}});
+    for (const auto& kv : meshServers_) {
+        if (servers_.count(kv.first)) continue;
+        for (const auto& owner : kv.second) {
+            const auto& entry = owner.second;
+            out.push_back({kv.first, entry.info, std::chrono::duration<double>(now - entry.received).count(), true, owner.first});
+        }
+    }
+    return out;
+}
+
+std::vector<MasterService::LiveServer> MasterService::localLiveServers() {
+    std::lock_guard<std::mutex> lock(mu_);
+    expireLocked();
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<LiveServer> out;
+    for (const auto& kv : servers_) {
+        out.push_back({kv.first, kv.second.info, std::chrono::duration<double>(now - kv.second.last).count(), false, {}});
+    }
+    return out;
+}
+
+void MasterService::upsertMeshServer(const ServerAddress& address, const GameInfo& info, int ttlSeconds,
+                                     const std::string& ownerPeerId) {
+    if (ttlSeconds <= 0 || ttlSeconds > 600 || ownerPeerId.empty()) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    expireLocked();
+    const auto now = std::chrono::steady_clock::now();
+    meshServers_[address][ownerPeerId] = {info, now, now + std::chrono::seconds(ttlSeconds)};
+}
+
+std::vector<std::string> MasterService::meshOwners(const ServerAddress& address) {
+    std::lock_guard<std::mutex> lock(mu_);
+    expireLocked();
+    std::vector<std::string> out;
+    if (servers_.count(address)) return out;
+    const auto it = meshServers_.find(address);
+    if (it != meshServers_.end()) {
+        for (const auto& entry : it->second) out.push_back(entry.first);
+    }
     return out;
 }
 
@@ -476,12 +524,39 @@ std::vector<ServerAddress> MasterService::localServers(const ListQuery& q) {
     return out;
 }
 
+static std::vector<ServerAddress> meshServersForQuery(MasterService& master, const ListQuery& q) {
+    std::vector<ServerAddress> out;
+    for (const auto& live : master.liveServers()) {
+        if (!live.fromMesh) continue;
+        const GameInfo& info = live.info;
+        if (!q.gameType.empty() && lowerAscii(q.gameType) != "any" && lowerAscii(q.gameType) != lowerAscii(info.gameType)) continue;
+        if (!q.missionType.empty() && lowerAscii(q.missionType) != "any" && lowerAscii(q.missionType) != lowerAscii(info.missionType)) continue;
+        if (info.playerCount < q.minPlayers) continue;
+        if (q.maxPlayers != 0 && q.maxPlayers != 100 && info.playerCount > q.maxPlayers) continue;
+        if (q.maxBots && info.numBots > q.maxBots) continue;
+        if (q.regions && !(info.regions & q.regions)) continue;
+        const uint32_t infoFlags = q.infoFlags & ~0x80u;
+        if (infoFlags && (info.infoFlags & infoFlags) != infoFlags) continue;
+        if (q.minCpu && info.cpuSpeed < q.minCpu) continue;
+        if (!q.buddies.empty()) {
+            bool any = false;
+            for (uint32_t buddy : q.buddies)
+                any = any || std::find(info.players.begin(), info.players.end(), buddy) != info.players.end();
+            if (!any) continue;
+        }
+        out.push_back(live.address);
+    }
+    return out;
+}
+
 std::vector<ServerAddress> MasterService::list(const ListQuery& q) {
     std::vector<ServerAddress> results;
     for (const MasterSource& s : sources()) {
         try {
             if (s.kind == MasterSource::Kind::Lan) {
                 for (auto& a : localServers(q)) results.push_back(a);
+            } else if (s.kind == MasterSource::Kind::Mesh) {
+                for (auto& a : meshServersForQuery(*this, q)) results.push_back(a);
             } else if (s.kind == MasterSource::Kind::TribesNext) {
                 for (auto& a : parseServerLines(fetch_(s.address + tribesNextListPath(q)))) results.push_back(a);
             } else {
@@ -504,7 +579,13 @@ void MasterService::gameTypes(std::vector<std::string>& games, std::vector<std::
         std::vector<std::string> sg, sm;
         try {
             if (s.kind == MasterSource::Kind::Lan) {
+                for (auto& live : localLiveServers()) {
+                    sg.push_back(live.info.gameType);
+                    sm.push_back(live.info.missionType);
+                }
+            } else if (s.kind == MasterSource::Kind::Mesh) {
                 for (auto& live : liveServers()) {
+                    if (!live.fromMesh) continue;
                     sg.push_back(live.info.gameType);
                     sm.push_back(live.info.missionType);
                 }
@@ -633,34 +714,34 @@ std::vector<Bytes> MasterService::handleDatagram(const Bytes& data, const std::s
 }
 
 bool MasterService::start(const std::string& host, int port) {
-    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (!ensureSockets()) { error_ = "socket initialization failed"; return false; }
+    Socket fd = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) { error_ = "socket failed"; return false; }
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, host.c_str(), &a.sin_addr) != 1 || ::bind(fd, (sockaddr*)&a, sizeof a) != 0) {
-        error_ = std::string("cannot bind UDP ") + host + ":" + std::to_string(port) + ": " + strerror(errno);
-        ::close(fd);
+        error_ = std::string("cannot bind UDP ") + host + ":" + std::to_string(port) + ": " + socketErrorText();
+        closeSocket(fd);
         return false;
     }
-    socklen_t len = sizeof a;
+    SocketLength len = sizeof a;
     getsockname(fd, (sockaddr*)&a, &len);
     port_ = ntohs(a.sin_port);
     fd_ = fd;
     stopping_ = false;
     thread_ = std::thread([this] {
         while (!stopping_) {
-            pollfd p{fd_, POLLIN, 0};
-            if (poll(&p, 1, 100) <= 0) continue;
+            if (!waitSocket(fd_, false, 100)) continue;
             uint8_t buf[2048];
             sockaddr_in from{};
-            socklen_t fl = sizeof from;
-            ssize_t n = ::recvfrom(fd_, buf, sizeof buf, 0, (sockaddr*)&from, &fl);
+            SocketLength fl = sizeof from;
+            auto n = ::recvfrom(fd_, reinterpret_cast<char*>(buf), sizeof buf, 0, (sockaddr*)&from, &fl);
             if (n <= 0) continue;
             char ip[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip);
             for (const Bytes& r : handleDatagram(Bytes(buf, buf + n), ip, ntohs(from.sin_port)))
-                ::sendto(fd_, r.data(), r.size(), 0, (sockaddr*)&from, fl);
+                ::sendto(fd_, reinterpret_cast<const char*>(r.data()), static_cast<int>(r.size()), 0, (sockaddr*)&from, fl);
         }
     });
     return true;
@@ -680,7 +761,7 @@ void MasterService::stop() {
     if (fd_ < 0) return;
     stopping_ = true;
     if (thread_.joinable()) thread_.join();
-    ::close(fd_);
+    closeSocket(fd_);
     fd_ = -1;
 }
 

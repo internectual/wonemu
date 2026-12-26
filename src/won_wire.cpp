@@ -1,16 +1,9 @@
+#include "won/platform_socket.h"
 #include "won/won_wire.h"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <cerrno>
 #include <cstring>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 namespace won {
 
@@ -122,82 +115,88 @@ void putBE16(Bytes& b, uint32_t v) {
 
 // ---------------- sockets ----------------
 
-static void setNoSigpipe(int fd) {
+static void setNoSigpipe(Socket fd) {
 #ifdef SO_NOSIGPIPE
     int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    socketOption(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #else
     (void)fd;
 #endif
 }
 
 void FrameSocket::setTimeout(int ms) {
+#ifdef _WIN32
+    DWORD tv = static_cast<DWORD>(std::max(ms, 0));
+#else
     timeval tv{ms / 1000, (ms % 1000) * 1000};
-    setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+#endif
+    socketOption(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    socketOption(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 }
 
 void FrameSocket::close() {
     if (fd_ >= 0) {
-        ::shutdown(fd_, SHUT_RDWR);
-        ::close(fd_);
+        ::shutdown(fd_, kShutdownBoth);
+        closeSocket(fd_);
         fd_ = -1;
     }
 }
 
 FrameSocket FrameSocket::connectTo(const std::string& host, int port, int timeoutMs, const std::string& localAddress) {
+    if (!ensureSockets()) throw WonError("socket initialization failed");
     addrinfo hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     addrinfo* res = nullptr;
     if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || !res)
         throw WonError("cannot resolve " + host);
-    int fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    Socket fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (fd < 0) { freeaddrinfo(res); throw WonError("socket failed"); }
     if (!localAddress.empty()) {
         sockaddr_in local{};
         local.sin_family = AF_INET;
         if (inet_pton(AF_INET, localAddress.c_str(), &local.sin_addr) != 1 ||
             ::bind(fd, (sockaddr*)&local, sizeof local) != 0) {
-            ::close(fd);
+            closeSocket(fd);
             freeaddrinfo(res);
             throw WonError("cannot bind local address " + localAddress);
         }
     }
-    int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    int rc = ::connect(fd, res->ai_addr, res->ai_addrlen);
-    freeaddrinfo(res);
-    if (rc != 0 && errno == EINPROGRESS) {
-        pollfd p{fd, POLLOUT, 0};
-        rc = poll(&p, 1, timeoutMs) == 1 ? 0 : -1;
-        if (rc == 0) {
-            int err = 0;
-            socklen_t len = sizeof err;
-            getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
-            if (err) rc = -1;
-        }
+    if (!socketNonblocking(fd, true)) {
+        freeaddrinfo(res);
+        closeSocket(fd);
+        throw WonError("cannot configure socket");
     }
-    if (rc != 0) { ::close(fd); throw WonError("cannot connect to " + host + ":" + std::to_string(port)); }
-    fcntl(fd, F_SETFL, flags);
+    int rc = ::connect(fd, res->ai_addr, res->ai_addrlen);
+    bool connecting = rc != 0 && socketConnecting();
+    freeaddrinfo(res);
+    if (connecting && waitSocket(fd, true, std::max(timeoutMs, 0))) {
+        int err = 0;
+        SocketLength len = sizeof err;
+        rc = socketGetOption(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && !err ? 0 : -1;
+    }
+    if (rc != 0 || !socketNonblocking(fd, false)) {
+        closeSocket(fd);
+        throw WonError("cannot connect to " + host + ":" + std::to_string(port));
+    }
     int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    socketOption(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     setNoSigpipe(fd);
     FrameSocket s(fd);
     s.setTimeout(timeoutMs);
     return s;
 }
 
-static bool recvExact(int fd, uint8_t* out, size_t n, bool cleanEof) {
+static bool recvExact(Socket fd, uint8_t* out, size_t n, bool cleanEof) {
     size_t got = 0;
     while (got < n) {
-        ssize_t r = ::recv(fd, out + got, n - got, 0);
+        auto r = socketRecv(fd, out + got, n - got);
         if (r == 0) {
             if (got == 0 && cleanEof) return false;
             throw WonError("Connection closed in the middle of a frame");
         }
         if (r < 0) {
-            if (errno == EINTR) continue;
+            if (socketInterrupted()) continue;
             throw WonError("socket read failed");
         }
         got += (size_t)r;
@@ -219,28 +218,29 @@ bool FrameSocket::recvFrame(Bytes& payload) {
 void FrameSocket::sendAll(const Bytes& data) {
     size_t sent = 0;
     while (sent < data.size()) {
-        ssize_t r = ::send(fd_, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+        auto r = socketSend(fd_, data.data() + sent, data.size() - sent);
         if (r < 0) {
-            if (errno == EINTR) continue;
+            if (socketInterrupted()) continue;
             throw WonError("socket write failed");
         }
+        if (r == 0) throw WonError("socket write failed");
         sent += (size_t)r;
     }
 }
 
 long FrameSocket::recvSome(uint8_t* out, size_t n) {
     for (;;) {
-        ssize_t r = ::recv(fd_, out, n, 0);
+        auto r = socketRecv(fd_, out, n);
         if (r >= 0) return (long)r;
-        if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return -1;
+        if (socketInterrupted()) continue;
+        if (socketWouldBlock()) return -1;
         throw WonError("socket read failed");
     }
 }
 
 std::string FrameSocket::peerAddress() const {
     sockaddr_in a{};
-    socklen_t len = sizeof a;
+    SocketLength len = sizeof a;
     if (getpeername(fd_, (sockaddr*)&a, &len) != 0) return "";
     char buf[INET_ADDRSTRLEN];
     inet_ntop(AF_INET, &a.sin_addr, buf, sizeof buf);
@@ -249,7 +249,7 @@ std::string FrameSocket::peerAddress() const {
 
 bool FrameSocket::fromThisMachine() const {
     sockaddr_in peer{}, me{};
-    socklen_t pl = sizeof peer, ml = sizeof me;
+    SocketLength pl = sizeof peer, ml = sizeof me;
     if (getpeername(fd_, (sockaddr*)&peer, &pl) != 0 || getsockname(fd_, (sockaddr*)&me, &ml) != 0) return false;
     return (ntohl(peer.sin_addr.s_addr) >> 24) == 127 || peer.sin_addr.s_addr == me.sin_addr.s_addr;
 }
@@ -257,39 +257,39 @@ bool FrameSocket::fromThisMachine() const {
 // ---------------- TcpServer ----------------
 
 bool TcpServer::start(const std::string& host, int port, Handler handler) {
+    if (!ensureSockets()) { error_ = "socket initialization failed"; return false; }
     handler_ = std::move(handler);
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    Socket fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { error_ = "socket failed"; return false; }
     int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    socketOption(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, host.c_str(), &a.sin_addr) != 1) {
-        ::close(fd);
+        closeSocket(fd);
         error_ = "bad bind address " + host;
         return false;
     }
     if (::bind(fd, (sockaddr*)&a, sizeof a) != 0 || ::listen(fd, 32) != 0) {
-        error_ = std::string("cannot listen on ") + host + ":" + std::to_string(port) + ": " + strerror(errno);
-        ::close(fd);
+        error_ = std::string("cannot listen on ") + host + ":" + std::to_string(port) + ": " + socketErrorText();
+        closeSocket(fd);
         return false;
     }
-    socklen_t len = sizeof a;
+    SocketLength len = sizeof a;
     getsockname(fd, (sockaddr*)&a, &len);
     port_ = ntohs(a.sin_port);
     listenFd_ = fd;
     stopping_ = false;
     acceptor_ = std::thread([this] {
         while (!stopping_) {
-            pollfd p{listenFd_, POLLIN, 0};
-            if (poll(&p, 1, 100) <= 0) continue;
+            if (!waitSocket(listenFd_, false, 100)) continue;
             sockaddr_in peer{};
-            socklen_t pl = sizeof peer;
-            int cfd = ::accept(listenFd_, (sockaddr*)&peer, &pl);
+            SocketLength pl = sizeof peer;
+            Socket cfd = ::accept(listenFd_, (sockaddr*)&peer, &pl);
             if (cfd < 0) continue;
             int on = 1;
-            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+            socketOption(cfd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
             char ip[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof ip);
             const int peerPort = ntohs(peer.sin_port);
@@ -329,11 +329,11 @@ void TcpServer::stop() {
     if (listenFd_ < 0) return;
     stopping_ = true;
     if (acceptor_.joinable()) acceptor_.join();
-    ::close(listenFd_);
+    closeSocket(listenFd_);
     listenFd_ = -1;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        for (int fd : openFds_) ::shutdown(fd, SHUT_RDWR);  // unblock handlers
+        for (Socket fd : openFds_) ::shutdown(fd, kShutdownBoth);  // unblock handlers
     }
     std::vector<Worker> workers;
     {

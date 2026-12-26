@@ -15,6 +15,7 @@ class PythonWrapperTests(unittest.TestCase):
                 "tribesnext": {"auth": None, "master": "url", "irc": "chat"},
                 "native": {"auth": None, "master": None, "irc": None},
                 "torque": {"master": "endpoint"},
+                "mesh": {"auth": None, "master": None, "irc": None},
             },
         )
         defaults = wonemu.default_backends()
@@ -22,6 +23,10 @@ class PythonWrapperTests(unittest.TestCase):
         self.assertEqual(wonemu.parse_backends(wonemu.format_backends(defaults)), defaults)
         with self.assertRaises(ValueError):
             wonemu.parse_backends('[{"kind":"native","auth":false}]')
+        mesh = defaults + [{"kind": "mesh", "auth": True, "master": True, "irc": True}]
+        self.assertEqual(wonemu.parse_backends(wonemu.format_backends(mesh)), mesh)
+        mesh_only = [{"kind": "mesh", "auth": True, "master": True, "irc": True}]
+        self.assertEqual(wonemu.parse_backends(wonemu.format_backends(mesh_only)), mesh_only)
         with self.assertRaises(ValueError):
             wonemu.parse_backends('[{"kind":"unknown","auth":true}]')
 

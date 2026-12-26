@@ -1,3 +1,4 @@
+#include "won/platform_file.h"
 #include "won/tribesnext.h"
 
 #include "won/blowfish.h"
@@ -13,8 +14,9 @@
 #include <fstream>
 #include <map>
 #include <sstream>
-#include <sys/stat.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 namespace won {
 
@@ -265,7 +267,7 @@ AccountCredentials unlockAccount(const std::string& publicStore, const std::stri
 
 void storeAccount(const std::string& path, const std::string& username, const std::string& value, bool keyed) {
     const size_t slash = path.rfind('/');
-    if (slash != std::string::npos && slash > 0) mkdir(path.substr(0, slash).c_str(), 0755);
+    if (slash != std::string::npos && slash > 0) makeDirectory(path.substr(0, slash).c_str(), 0755);
     std::vector<std::string> kept;
     bool ok = false;
     const std::string text = readFile(path, ok);
@@ -276,14 +278,20 @@ void storeAccount(const std::string& path, const std::string& username, const st
             if (!l.empty()) kept.push_back(l);
         }
     kept.push_back(keyed ? username + "\t" + value : value);
+#ifdef _WIN32
+    std::string contents;
+    for (const std::string& l : kept) contents += l + "\n";
+    if (!writePrivateFile(path, contents)) throw WonError("cannot write " + path);
+#else
     const std::string tmp = path + ".tmp";
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) throw WonError("cannot write " + path);
         for (const std::string& l : kept) out << l << "\n";
     }
-    chmod(tmp.c_str(), 0600);
+    restrictFile(tmp.c_str(), 0600);
     if (rename(tmp.c_str(), path.c_str()) != 0) throw WonError("cannot replace " + path);
+#endif
 }
 
 // ---------------- T2CSRI helpers ----------------
@@ -335,6 +343,78 @@ std::string decryptServerChallenge(const AccountCredentials& cred, const std::st
     const std::string half = plain.substr(clientChallenge.size());
     if (half.empty() || !isHex(half)) throw WonError("Malformed server challenge");
     return half;
+}
+
+namespace {
+BigInt boundTribesNextProofExpected(const AccountCertificate& certificate, const std::string& serverPeerId,
+                                   const std::string& clientNonce, const std::string& serverNonce) {
+    if (serverPeerId.empty() || serverPeerId.size() > 256 || serverPeerId.find('\0') != std::string::npos ||
+        clientNonce.size() != 64 || !isHex(clientNonce) || serverNonce.size() != 64 || !isHex(serverNonce))
+        throw WonError("Invalid mesh proof context");
+    if (BigInt::fromHex(clientNonce).isZero() || BigInt::fromHex(serverNonce).isZero())
+        throw WonError("Mesh proof nonces must be nonzero");
+    const std::string fingerprint = hexEncode(sha256(toBytes(certificate.wireText)));
+    std::string transcript("wonemu-mesh-auth-v1\0", sizeof("wonemu-mesh-auth-v1\0") - 1);
+    transcript += serverPeerId;
+    transcript.push_back('\0');
+    transcript += lower(clientNonce);
+    transcript.push_back('\0');
+    transcript += lower(serverNonce);
+    transcript.push_back('\0');
+    transcript += fingerprint;
+    const BigInt range = certificate.modulus - BigInt(3);
+    if (range <= BigInt(0)) throw WonError("TribesNext certificate modulus is too small");
+    return BigInt::fromBytesBE(sha256(toBytes(transcript))) % range + BigInt(2);
+}
+}  // namespace
+
+TribesNextProofChallenge createTribesNextProofChallenge(const std::string& certificate,
+                                                        const std::string& serverPeerId,
+                                                        const std::string& clientNonce,
+                                                        const std::string& serverNonce) {
+    if (!verifyCertificate(certificate)) throw WonError("Untrusted TribesNext certificate");
+    const AccountCertificate parsed = parseCertificate(certificate);
+    TribesNextProofChallenge challenge;
+    challenge.certificateFingerprint = hexEncode(sha256(toBytes(parsed.wireText)));
+    challenge.expected = boundTribesNextProofExpected(parsed, serverPeerId, clientNonce, serverNonce);
+    challenge.ciphertextHex = BigInt::powMod(challenge.expected, parsed.exponent, parsed.modulus).toHex();
+    return challenge;
+}
+
+bool verifyTribesNextProofContextResponse(const AccountCertificate& certificate,
+                                          const std::string& serverPeerId,
+                                          const std::string& clientNonce,
+                                          const std::string& serverNonce,
+                                          const std::string& responseHex) {
+    if (!verifyCertificate(certificate.wireText) || responseHex.empty() || responseHex.size() > kMaxRsaHexChars)
+        return false;
+    try {
+        const AccountCertificate parsed = parseCertificate(certificate.wireText);
+        const BigInt expected = boundTribesNextProofExpected(parsed, serverPeerId, clientNonce, serverNonce);
+        const BigInt response = BigInt::fromHex(responseHex);
+        return response < parsed.modulus && response == expected;
+    } catch (const WonError&) {
+        return false;
+    }
+}
+
+bool verifyTribesNextProofResponse(const AccountCertificate& certificate,
+                                   const TribesNextProofChallenge& challenge,
+                                   const std::string& responseHex) {
+    if (challenge.expected <= BigInt(1) || challenge.expected >= certificate.modulus || responseHex.empty() ||
+        responseHex.size() > kMaxRsaHexChars)
+        return false;
+    try {
+        if (challenge.certificateFingerprint != hexEncode(sha256(toBytes(certificate.wireText)))) return false;
+        const BigInt ciphertext = BigInt::fromHex(challenge.ciphertextHex);
+        if (ciphertext >= certificate.modulus ||
+            BigInt::powMod(challenge.expected, certificate.exponent, certificate.modulus) != ciphertext)
+            return false;
+        const BigInt response = BigInt::fromHex(responseHex);
+        return response < certificate.modulus && response == challenge.expected;
+    } catch (const WonError&) {
+        return false;
+    }
 }
 
 // ---------------- account server ----------------
@@ -422,23 +502,29 @@ std::string trimSpace(std::string s) {
 // Checks the certificate/key pair unlocks (against temporary stores) before touching the real stores.
 AccountCredentials installChecked(const std::string& username, const std::string& password, const std::string& certificate,
                                   const std::string& encrypted, const std::string& publicStore, const std::string& privateStore) {
+#ifdef _WIN32
+    const std::string dir = (std::filesystem::temp_directory_path() / ("torch-tn-" + hexEncode(randomBytes(16)))).string();
+    if (!std::filesystem::create_directory(dir)) throw WonError("cannot create a temporary directory");
+#else
     char tmpl[] = "/tmp/torch-tn-XXXXXX";
     if (!mkdtemp(tmpl)) throw WonError("cannot create a temporary directory");
-    const std::string dir = tmpl, pub = dir + "/public.store", priv = dir + "/private.store";
+    const std::string dir = tmpl;
+#endif
+    const std::string pub = dir + "/public.store", priv = dir + "/private.store";
     AccountCredentials cred;
     try {
         storeAccount(pub, username, certificate, false);
         storeAccount(priv, username, encrypted, true);
         cred = unlockAccount(pub, priv, username, password);
     } catch (...) {
-        unlink(pub.c_str());
-        unlink(priv.c_str());
-        rmdir(dir.c_str());
+        std::filesystem::remove(pub);
+        std::filesystem::remove(priv);
+        std::filesystem::remove(dir);
         throw;
     }
-    unlink(pub.c_str());
-    unlink(priv.c_str());
-    rmdir(dir.c_str());
+    std::filesystem::remove(pub);
+    std::filesystem::remove(priv);
+    std::filesystem::remove(dir);
     storeAccount(publicStore, username, certificate, false);
     storeAccount(privateStore, username, encrypted, true);
     return cred;

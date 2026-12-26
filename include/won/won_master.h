@@ -1,4 +1,5 @@
 #pragma once
+#include "won/platform_socket.h"
 // Master-server service (wonemu.py handle_master_datagram :3606 and its
 // source helpers): the Torque master UDP protocol, a table of heartbeating
 // game servers ("lan"), the TribesNext HTTP list ("tribesnext") and a
@@ -57,7 +58,7 @@ Bytes encodeListRequest(const ListQuery& q);
 
 // ---- sources ----
 struct MasterSource {
-    enum class Kind { Lan, TribesNext, Torque } kind = Kind::Lan;
+    enum class Kind { Lan, Mesh, TribesNext, Torque } kind = Kind::Lan;
     std::string address;  // tribesnext: base URL; torque: host:port; lan: empty
 };
 // "kind[=address],..." (wonemu parse_master_sources). Throws WonError on a bad spec.
@@ -104,8 +105,20 @@ public:
         ServerAddress address;
         GameInfo info;
         double ageSeconds = 0;
+        bool fromMesh = false;
+        std::string meshOwner;
     };
     std::vector<LiveServer> liveServers();
+    // Live game-server heartbeats received locally; used to announce local
+    // servers into the P2P mesh without re-publishing remote records.
+    std::vector<LiveServer> localLiveServers();
+    // A validated mesh advertisement. `ttlSeconds` is bounded by the mesh
+    // protocol and expires this record independently of local heartbeats.
+    void upsertMeshServer(const ServerAddress& address, const GameInfo& info, int ttlSeconds,
+                          const std::string& ownerPeerId = {});
+    // Empty means no live advertisement (or a local heartbeat owns the
+    // address). Multiple owners are ambiguous; none can pin the browser row.
+    std::vector<std::string> meshOwners(const ServerAddress& address);
     void setHeartbeatTimeoutSeconds(int s) { timeoutSeconds_ = s; }
     // Blocks until in-flight TribesNext heartbeat publications finish (tests, shutdown).
     void waitForPublishes();
@@ -119,8 +132,15 @@ private:
     struct Entry {
         GameInfo info;
         std::chrono::steady_clock::time_point last;
+
     };
     std::map<ServerAddress, Entry> servers_;
+    struct MeshEntry {
+        GameInfo info;
+        std::chrono::steady_clock::time_point received;
+        std::chrono::steady_clock::time_point expires;
+    };
+    std::map<ServerAddress, std::map<std::string, MeshEntry>> meshServers_;
     struct Session {
         uint32_t session, key;
         std::chrono::steady_clock::time_point at;
@@ -128,7 +148,8 @@ private:
     std::map<ServerAddress, Session> sessions_;
     int timeoutSeconds_ = 180;
     std::vector<std::future<void>> publishes_;
-    int fd_ = -1, port_ = 0;
+    Socket fd_ = -1;
+    int port_ = 0;
     std::string error_;
     std::atomic<bool> stopping_{false};
     std::thread thread_;

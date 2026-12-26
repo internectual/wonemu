@@ -120,6 +120,23 @@ int main() {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     CHECK(svc.list(any()).empty());
 
+    // An address-only browser cannot choose between authenticated owners.
+    MasterService mesh;
+    mesh.setSources(parseMasterSources("mesh"));
+    ServerAddress meshAddress;
+    CHECK(ServerAddress::parse("192.0.2.1:28000", meshAddress));
+    mesh.upsertMeshServer(meshAddress, sample("CTFGame", "Katabatic", 1), 60, "owner-a");
+    CHECK(mesh.meshOwners(meshAddress) == std::vector<std::string>{"owner-a"});
+    mesh.upsertMeshServer(meshAddress, sample("CTFGame", "Slapdash", 2), 1, "owner-b");
+    CHECK(mesh.meshOwners(meshAddress).size() == 2);
+    CHECK(mesh.liveServers().size() == 2);
+    CHECK(mesh.list(any()).size() == 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    CHECK(mesh.meshOwners(meshAddress) == std::vector<std::string>{"owner-a"});
+    register_(mesh, "192.0.2.1", 28000, sample("CTFGame", "Legacy", 1));
+    CHECK(mesh.meshOwners(meshAddress).empty());
+    CHECK(mesh.localLiveServers().size() == 1);
+
     // ---- TribesNext source via a fake fetcher, merged with the local table ----
     std::mutex mu;
     std::vector<std::string> urls;

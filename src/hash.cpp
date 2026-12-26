@@ -1,8 +1,17 @@
 #include "won/hash.h"
 
 #include <cstring>
+#include <algorithm>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 #if defined(__linux__)
 #include <sys/random.h>
 #endif
@@ -190,6 +199,15 @@ Bytes pbkdf2HmacSha256(const Bytes& password, const Bytes& salt, uint32_t iterat
 
 Bytes randomBytes(size_t n) {
     Bytes out(n);
+#ifdef _WIN32
+    size_t got = 0;
+    while (got < n) {
+        ULONG count = static_cast<ULONG>(std::min(n - got, size_t(0x7fffffff)));
+        if (BCryptGenRandom(nullptr, out.data() + got, count, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+            throw WonError("random generation failed");
+        got += count;
+    }
+#else
     size_t got = 0;
 #if defined(__linux__)
     while (got < n) {
@@ -208,6 +226,7 @@ Bytes randomBytes(size_t n) {
         }
         close(fd);
     }
+#endif
     return out;
 }
 

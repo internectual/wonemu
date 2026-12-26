@@ -1,3 +1,4 @@
+#include "won/platform_file.h"
 #include "won/won_dbquery.h"
 
 #include "won/tribesnext.h"
@@ -47,7 +48,7 @@ DbResult fail(const std::string& text, const std::string& result = "") {
 std::string formatDate(int64_t t) {
     time_t tt = (time_t)t;
     tm tmv{};
-    localtime_r(&tt, &tmv);
+    localTime(tt, tmv);
     char buf[32];
     strftime(buf, sizeof buf, "%m/%d/%Y %H:%M", &tmv);
     return buf;
@@ -413,7 +414,7 @@ std::string fieldAt(const std::vector<std::string>& f, size_t i, const std::stri
 std::string formatDay(int64_t t) {
     time_t tt = (time_t)t;
     tm tmv{};
-    localtime_r(&tt, &tmv);
+    localTime(tt, tmv);
     char buf[16];
     strftime(buf, sizeof buf, "%m/%d/%Y", &tmv);
     return buf;
@@ -521,6 +522,20 @@ TnClan tnClan(DbQuery& q, const std::string& referenceIn) {
 DbResult playerProfile(DbQuery& q) {
     std::string requested = firstField(q.arguments);
     if (requested.empty()) requested = q.session.username;
+    static const std::string meshPrefix = "mesh:12D3KooW";
+    if (q.session.meshChat && requested.compare(0, meshPrefix.size(), meshPrefix) == 0) {
+        Json card;
+        if (requested.size() > 69 || !q.emulator.meshPublicProfile(requested.substr(5), card))
+            return fail("Public Mesh profile unavailable");
+        const Json* name = card.find("display_name");
+        const Json* bio = card.find("bio");
+        if (!name || !name->isString()) return fail("Public Mesh profile unavailable");
+        // Remote cards never allocate a local account, GUID or tribe membership.
+        DbResult r = ok("");
+        r.status = joinTabs({"0", "", name->asString(), "", "0", "0", "", "1", "", ""}, 0);
+        if (bio && bio->isString()) r.result = bio->asString();
+        return r;
+    }
     CommunityStore& store = *q.emulator.community();
     TnProfile remote = tnProfile(q, requested);
     if (remote.state == Remote::Unavailable) return fail("TribesNext profile unavailable");

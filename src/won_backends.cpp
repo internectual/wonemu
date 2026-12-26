@@ -6,7 +6,7 @@
 
 namespace won {
 
-const char* const kBackendKinds[3] = {"tribesnext", "native", "torque"};
+const char* const kBackendKinds[4] = {"tribesnext", "native", "torque", "mesh"};
 
 void parseEndpoint(const std::string& text, std::string& host, int& port) {
     std::string t = text;
@@ -30,6 +30,7 @@ KindServices servicesOf(const std::string& kind) {
     if (kind == "tribesnext") return {'n', 'u', 'c'};
     if (kind == "native") return {'n', 'n', 'n'};
     if (kind == "torque") return {0, 'e', 0};
+    if (kind == "mesh") return {'n', 'n', 'n'};
     throw WonError("Unknown backend kind: " + kind);
 }
 
@@ -147,6 +148,7 @@ std::vector<MasterSource> backendsMasterSources(const std::vector<Backend>& back
         MasterSource s;
         if (b.kind == "tribesnext") { s.kind = MasterSource::Kind::TribesNext; s.address = b.master.address; }
         else if (b.kind == "native") { s.kind = MasterSource::Kind::Lan; }
+        else if (b.kind == "mesh") { s.kind = MasterSource::Kind::Mesh; }
         else { s.kind = MasterSource::Kind::Torque; s.address = b.master.address; }
         bool dup = false;
         for (const MasterSource& o : out) dup = dup || (o.kind == s.kind && o.address == s.address);
@@ -169,6 +171,13 @@ std::vector<Backend> backendsFromMasterSources(const std::vector<MasterSource>& 
         t.kind = "torque";
         t.master = {true, s.address, true};
         b.push_back(t);
+    }
+    for (const MasterSource& s : sources) {
+        if (s.kind != MasterSource::Kind::Mesh) continue;
+        Backend m;
+        m.kind = "mesh";
+        m.master = {true, "", true};
+        b.push_back(m);
     }
     return b;
 }

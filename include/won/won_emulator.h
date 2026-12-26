@@ -10,6 +10,7 @@
 #include "won/won_directory.h"
 #include "won/cd_key.h"
 #include "won/won_master.h"
+#include "won/won_mesh.h"
 #include "won/won_traffic.h"
 #include "won/won_wire.h"
 
@@ -55,6 +56,13 @@ struct EmulatorConfig {
     std::string communityDb;              // default <stateDir>/community.sqlite3
     std::optional<Group> rootGroup;       // retail clients: the group embedded in their binary
     std::string tribesnextMasterUrl = kTribesNextMasterUrl;
+    // Optional P2P sidecar. wonemu translates signed server advertisements and
+    // IRC channel chat into its existing T2-facing services.
+    std::string meshSidecar;
+    bool identityProbe = false; // --ensure must not run a second node with the same key
+
+    std::string meshListen = "/ip4/0.0.0.0/tcp/0";
+    std::vector<std::string> meshBootstrapPeers;
     // Stock Create Account dialog: allowed, and how strictly the CD key is checked.
     bool accountCreation = true;
     std::string clientBinary;             // retail client the root group was read from (identity only)
@@ -74,7 +82,7 @@ struct AuthSession {
     uint32_t userId = 0;
     // The community and chat backends chosen for this login (Emulator::sessionBackends).
     std::string community = "native";  // "native" | "tribesnext" | "" (none)
-    std::string chatKind, chatAddress;
+    std::string chatKind, chatAddress, meshPeerId, meshAlias;
     std::shared_ptr<AccountCredentials> tribesnext;  // the unlocked account key of a TribesNext login
     Bytes sessionKey, reply;
     DsaKey clientKey;
@@ -131,6 +139,8 @@ public:
     std::vector<std::pair<std::string, AuthSession>> authSessions();
 
     MasterService& master() { return master_; }
+    std::vector<MasterService::LiveServer> liveServers() { return master_.liveServers(); }
+    Json meshServerListJson();
     TrafficLog& log() { return log_; }
     const std::vector<Backend>& backends() const { return backends_; }
     // The report a launcher probes with (wonemu.py identity()), as compact JSON.
@@ -140,6 +150,40 @@ public:
     void waitForStop();
     bool stopRequested() const { return stop_; }
     std::string advertisedAddress() const { return advertise_; }
+    bool meshShareFile(const std::string& path, Json& response, std::string& error) {
+        return mesh_.shareFile(path, response, error);
+    }
+    bool meshListFiles(Json& response, std::string& error) { return mesh_.listFiles(response, error); }
+    bool meshFetchFile(const std::string& owner, const std::string& hash, const std::string& destination,
+                       Json& response, std::string& error) {
+        return mesh_.fetchFile(owner, hash, destination, response, error);
+    }
+    bool meshUnshareFile(const std::string& hash, Json& response, std::string& error) {
+        return mesh_.unshareFile(hash, response, error);
+    }
+    bool meshAuthBegin(const std::string& peer, const std::string& certificate, const std::string& nonce,
+                       Json& response, std::string& error) {
+        return mesh_.meshAuthBegin(peer, certificate, nonce, response, error);
+    }
+    bool meshAuthComplete(const std::string& challenge, const std::string& proof, Json& response,
+                          std::string& error) {
+        return mesh_.meshAuthComplete(challenge, proof, response, error);
+    }
+    bool meshPublicProfile(const std::string& peerId, Json& card) {
+        return explicitMeshCommunity_ && mesh_.publicProfile(peerId, card);
+    }
+    bool meshIdentityPublic(Json& response, std::string& error) { return mesh_.meshIdentityPublic(response, error); }
+    bool meshIdentitySign(const std::string& transcript, Json& response, std::string& error) {
+        return mesh_.meshIdentitySign(transcript, response, error);
+    }
+    bool meshGameTunnel(const std::string& peer, uint16_t port, Json& response, std::string& error) {
+        return mesh_.meshGameTunnel(peer, port, response, error);
+    }
+    bool meshIdentityNonce(Json& response, std::string& error) { return mesh_.meshIdentityNonce(response, error); }
+    bool meshIdentityVerify(const std::string& peer, const std::string& key, const std::string& transcript,
+                            const std::string& signature, Json& response, std::string& error) {
+        return mesh_.meshIdentityVerify(peer, key, transcript, signature, response, error);
+    }
     // The community database (accounts, profiles, news ...); in memory when stateDir is empty.
     std::shared_ptr<CommunityStore> community() { return community_; }
     // ---- DBProxy support ----
@@ -196,6 +240,7 @@ private:
     std::shared_ptr<IrcHub> irc_;
     std::atomic<uint64_t> connectionCounter_{0};
     MasterService master_;
+    MeshSidecar mesh_;
     std::shared_ptr<RobotClient> robot_;
     TrafficLog log_;
     std::vector<Backend> backends_;
@@ -209,6 +254,9 @@ private:
     std::mutex recoveryMu_;
     std::map<std::pair<std::string, Bytes>, std::chrono::steady_clock::time_point> recoveryFailures_;
     std::vector<std::shared_ptr<AccountBackend>> accountBackends_;
+    bool meshAuthEnabled_ = false, explicitMeshCommunity_ = false, meshCommunityEnabled_ = false;
+    std::string meshPeerId_, meshAlias_, meshSecret_, meshAccountKey_;
+    std::string meshLoginFile_;
     std::map<std::string, AuthSession> sessions_;
 };
 
